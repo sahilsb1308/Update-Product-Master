@@ -33,6 +33,7 @@ else:
         scopes=['https://www.googleapis.com/auth/spreadsheets'])
 
 svc = build('sheets', 'v4', credentials=creds)
+print(f"  Auth: {creds.service_account_email}")
 
 def sheets_get(sheet_id, range_):
     return svc.spreadsheets().values().get(
