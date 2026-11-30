@@ -1,7 +1,6 @@
 import os
 import json
 import time
-import tempfile
 import warnings
 import requests
 from datetime import datetime, date
@@ -9,6 +8,7 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
 warnings.filterwarnings('ignore')
+
 # ── Config ────────────────────────────────────────────────────────────────────
 SHOPIFY    = 'swiss-beauty-dev.myshopify.com'
 TOKEN_URL  = 'https://backgroundprocessor.swiss-custom.site/api/public/token/generate'
@@ -19,15 +19,19 @@ PM_ID      = '1_ySi3vpJQoUfRXzFpNCWPRG3euZbeflQLSYCPD5UA3c'
 NPD_CUTOFF = date(2026, 4, 10)
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
-sa_json = os.environ.get('GOOGLE_SA_JSON')
+sa_json = os.environ.get('GOOGLE_SA_JSON', '').strip()
 if sa_json:
-    sa_info = json.loads(sa_json)
+    try:
+        sa_info = json.loads(sa_json)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"GOOGLE_SA_JSON is not valid JSON: {e}")
     creds = service_account.Credentials.from_service_account_info(
         sa_info, scopes=['https://www.googleapis.com/auth/spreadsheets'])
 else:
     creds = service_account.Credentials.from_service_account_file(
         '/Users/sahil/Documents/Product Master/product-master-502007-8819582162a6.json',
         scopes=['https://www.googleapis.com/auth/spreadsheets'])
+
 svc = build('sheets', 'v4', credentials=creds)
 
 def sheets_get(sheet_id, range_):
@@ -82,20 +86,20 @@ while url:
 
 print(f"  {len(seen_skus)} unique Shopify SKUs from {page} pages")
 
-# ── Step 2: Read "Inventory Dashboard" sheet (the SKU Master) ─────────────────
+# ── Step 2: Read Inventory Dashboard (primary SKU master) ─────────────────────
 # Header at row 5 (index 4):
-#  A(0)=Old ERP, B(1)=New ERP (BC SKU), C(2)=Old SKU (Easyecom),
-#  D(3)=Description (Title), E(4)=Description 2 (Variant),
-#  F(5)=Old EAN, G(6)=New EAN, H(7)=Master Code, I(8)=Parent Code,
-#  J(9)=Sku Status, K(10)=Category, L(11)=Sub Category, O(14)=Launch Type
+#  B(1)=New ERP (BC SKU), C(2)=Old SKU (Easyecom),
+#  D(3)=Title, E(4)=Variant, G(6)=New EAN, I(8)=Parent Code,
+#  J(9)=Status, K(10)=Category, L(11)=Sub Category, O(14)=Launch Type
 print("Step 2: Reading Inventory Dashboard (SKU Master)...")
 inv_raw = sheets_get(INV_ID, "'Inventory Dashboard'!A:O")
 
-inv_by_bc     = {}   # bc_sku  → dict of all fields
-inv_by_old    = {}   # old_sku → bc_sku
-inv_by_parent = {}   # parent  → bc_sku
+inv_by_bc     = {}
+inv_by_old    = {}
+inv_by_parent = {}
+inv_by_ean    = {}   # ean → bc_sku (for fallback)
 
-for row in inv_raw[4:]:   # skip 4 header rows; data from row 5 onward
+for row in inv_raw[4:]:
     def g(i): return row[i].strip() if len(row) > i and row[i] else ''
     bc      = g(1)
     old     = g(2)
@@ -105,27 +109,29 @@ for row in inv_raw[4:]:   # skip 4 header rows; data from row 5 onward
         variant = ''
     else:
         variant = variant.title()
-    new_ean  = g(6)
-    parent   = g(8)
-    status   = g(9)
-    cat      = g(10)
-    subcat   = g(11)
-    ltype    = g(14)
+    new_ean = g(6)
+    parent  = g(8)
+    status  = g(9)
+    cat     = g(10)
+    subcat  = g(11)
+    ltype   = g(14)
 
     if bc:
         inv_by_bc[bc] = {
-            'title': title, 'variant': variant,
-            'ean': new_ean, 'status': status,
-            'cat': cat, 'subcat': subcat, 'ltype': ltype,
+            'title': title, 'variant': variant, 'ean': new_ean,
+            'status': status, 'cat': cat, 'subcat': subcat, 'ltype': ltype,
         }
+        if new_ean and new_ean not in inv_by_ean:
+            inv_by_ean[new_ean] = bc
     if old and old not in ('*', ''):
         inv_by_old[old] = bc
     if parent and parent not in ('*', ''):
         inv_by_parent[parent] = bc
 
-print(f"  {len(inv_by_bc)} BC SKUs, {len(inv_by_old)} old→BC mappings")
+print(f"  {len(inv_by_bc)} BC SKUs, {len(inv_by_old)} old→BC mappings, {len(inv_by_ean)} EAN mappings")
 
-def resolve(shopify_sku):
+def resolve(shopify_sku, shopify_ean=''):
+    """Return (bc_sku, data_dict) trying SKU then EAN fallback."""
     if shopify_sku in inv_by_bc:
         return shopify_sku, inv_by_bc[shopify_sku]
     if shopify_sku in inv_by_old:
@@ -134,19 +140,48 @@ def resolve(shopify_sku):
     if shopify_sku in inv_by_parent:
         bc = inv_by_parent[shopify_sku]
         return bc, inv_by_bc.get(bc, {})
+    if shopify_ean and shopify_ean in inv_by_ean:
+        bc = inv_by_ean[shopify_ean]
+        return bc, inv_by_bc.get(bc, {})
     return '', {}
 
-# ── Step 3: Launch date from Product Master Excel Report ──────────────────────
-print("Step 3: Reading Product Master for Launch Date...")
+# ── Step 3: Read Product Master Excel Report (secondary fallback) ──────────────
+# col A=SKU(ERP), col Y(24)=EAN, col Z(25)=Status, col I(8)=Category,
+# col N(13)=Parent SKU, col f(37)=Launch Date, col g(38)=Launch Type
+print("Step 3: Reading Product Master Excel Report (fallback)...")
 pm_raw = sheets_get(PM_ID, "'Product Master Excel Report'!A:AM")
-pm_launch = {}
+
+pm_by_sku  = {}   # erp_sku → data
+pm_by_ean  = {}   # ean     → erp_sku
+pm_launch  = {}   # sku     → launch date
+
 for row in pm_raw[1:]:
     def g(i): return row[i].strip() if len(row) > i and row[i] else ''
-    code = g(0).split()[0] if g(0) else ''
-    ld   = g(37)
-    if code and ld and code not in pm_launch:
+    code  = g(0).split()[0] if g(0) else ''
+    name  = g(1).title()
+    cat   = g(8)
+    ean   = g(24)
+    status= g(25)
+    ld    = g(37)
+    ltype = g(38)
+    if not code:
+        continue
+    pm_by_sku[code] = {'title': name, 'ean': ean, 'status': status, 'cat': cat, 'ltype': ltype}
+    if ean and ean not in pm_by_ean:
+        pm_by_ean[ean] = code
+    if ld and code not in pm_launch:
         pm_launch[code] = ld
-print(f"  {len(pm_launch)} launch date entries")
+
+print(f"  {len(pm_by_sku)} PM SKUs, {len(pm_by_ean)} EAN mappings")
+
+def get_pm_fallback(shopify_sku, shopify_ean):
+    """Try to find ERP SKU + data from PM sheet via SKU or EAN."""
+    if shopify_sku in pm_by_sku:
+        return shopify_sku, pm_by_sku[shopify_sku]
+    if shopify_ean and shopify_ean in pm_by_ean:
+        bc = pm_by_ean[shopify_ean]
+        return bc, pm_by_sku.get(bc, {})
+    return '', {}
 
 def get_launch(sku, erp):
     for k in [sku, erp]:
@@ -165,14 +200,24 @@ def launch_type_from_date(ld):
 # ── Step 4: Build Shopify rows ────────────────────────────────────────────────
 print("Step 4: Building Shopify rows...")
 rows = []
+pm_fallback_count = 0
 for sku in sorted(seen_skus):
-    erp, d = resolve(sku)
-    sf      = shopify_data.get(sku, {})
-    launch  = get_launch(sku, erp)
-    ltype   = d.get('ltype', '') or launch_type_from_date(launch)
+    sf  = shopify_data.get(sku, {})
+    sf_ean = sf.get('ean', '')
+
+    erp, d = resolve(sku, sf_ean)
+
+    # If Inventory Dashboard had no match, try Product Master as fallback
+    if not erp:
+        erp, d = get_pm_fallback(sku, sf_ean)
+        if erp:
+            pm_fallback_count += 1
+
+    launch = get_launch(sku, erp)
+    ltype  = d.get('ltype', '') or launch_type_from_date(launch)
     rows.append([
         sku, erp,
-        d.get('ean', '') or sf.get('ean', ''),
+        d.get('ean', '') or sf_ean,
         d.get('title', '') or sf.get('title', ''),
         d.get('variant', '') or sf.get('variant', ''),
         launch,
@@ -181,7 +226,8 @@ for sku in sorted(seen_skus):
         d.get('status', ''),
         ltype,
     ])
-print(f"  {len(rows)} Shopify rows")
+
+print(f"  {len(rows)} Shopify rows ({pm_fallback_count} filled via PM fallback)")
 
 # ── Step 5: ERP-only rows ─────────────────────────────────────────────────────
 print("Step 5: Building ERP-only rows...")
